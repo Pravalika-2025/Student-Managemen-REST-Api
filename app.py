@@ -1,41 +1,23 @@
 
 from flask import Flask, jsonify, request
+import sqlite3
+import logging
+
 from database import get_db_connection, create_table
-from email_validator import validate_email, EmailNotValidError
-from functools import wraps
+from auth import require_api_key
+from validation import validate_student_data
+from logger_config import setup_logger
+
 
 app = Flask(__name__)
-
-# Demo API key for internship project
-API_KEY = "mysecret123"
-
-
-# API authentication decorator
-def require_api_key(function):
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        key = request.headers.get("X-API-Key")
-
-        if key != API_KEY:
-            return jsonify({"error": "Unauthorized access"}), 401
-
-        return function(*args, **kwargs)
-
-    return wrapper
-
-
-# Email validation
-def is_valid_email(email):
-    try:
-        validate_email(email, check_deliverability=False)
-        return True
-    except EmailNotValidError:
-        return False
+logger = setup_logger()
 
 
 # Home route
-@app.route("/")
+@app.route("/", methods=["GET"])
 def home():
+    logger.info("Home endpoint accessed")
+
     return jsonify({
         "message": "Welcome to Student Management API",
         "status": "Running successfully"
@@ -46,131 +28,200 @@ def home():
 @app.route("/students", methods=["POST"])
 @require_api_key
 def add_student():
-    data = request.get_json()
 
-    if not data:
-        return jsonify({"error": "JSON data is required"}), 400
+    data = request.get_json(silent=True)
 
-    required_fields = ["name", "email", "department", "age"]
+    if data is None:
+        return jsonify({"error": "Valid JSON data is required"}), 400
 
-    for field in required_fields:
-        if field not in data or data[field] in (None, ""):
-            return jsonify({"error": f"{field} is required"}), 400
+    error = validate_student_data(data)
 
-    if not isinstance(data["age"], int) or data["age"] <= 0:
-        return jsonify({"error": "Age must be a positive integer"}), 400
+    if error:
+        return jsonify({"error": error}), 400
 
-    if not is_valid_email(data["email"]):
-        return jsonify({"error": "Invalid email address"}), 400
-
-    conn = get_db_connection()
+    conn = None
 
     try:
-        conn.execute(
-            "INSERT INTO students (name, email, department, age) VALUES (?, ?, ?, ?)",
-            (data["name"], data["email"], data["department"], data["age"])
+        conn = get_db_connection()
+
+        cursor = conn.execute(
+            """INSERT INTO students
+            (name, email, department, age)
+            VALUES (?, ?, ?, ?)""",
+            (
+                data["name"].strip(),
+                data["email"].strip(),
+                data["department"].strip(),
+                data["age"]
+            )
         )
+
         conn.commit()
 
-        return jsonify({"message": "Student added successfully"}), 201
+        logger.info("Student created with ID %s", cursor.lastrowid)
 
-    except Exception:
-        return jsonify({"error": "Email already exists or invalid data"}), 400
+        return jsonify({
+            "message": "Student added successfully",
+            "student_id": cursor.lastrowid
+        }), 201
+
+    except sqlite3.IntegrityError:
+        logger.warning("Duplicate student email attempted")
+        return jsonify({"error": "Email already exists"}), 409
+
+    except sqlite3.Error:
+        logger.exception("Database error while adding student")
+        return jsonify({"error": "Database operation failed"}), 500
 
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 # Get all students
 @app.route("/students", methods=["GET"])
 def get_students():
-    conn = get_db_connection()
-    students = conn.execute("SELECT * FROM students").fetchall()
-    conn.close()
 
-    return jsonify([dict(student) for student in students])
+    conn = None
+
+    try:
+        conn = get_db_connection()
+        students = conn.execute(
+            "SELECT * FROM students"
+        ).fetchall()
+
+        return jsonify([dict(student) for student in students]), 200
+
+    except sqlite3.Error:
+        logger.exception("Failed to retrieve students")
+        return jsonify({"error": "Database operation failed"}), 500
+
+    finally:
+        if conn:
+            conn.close()
 
 
 # Get one student
 @app.route("/students/<int:student_id>", methods=["GET"])
 def get_student(student_id):
-    conn = get_db_connection()
-    student = conn.execute(
-        "SELECT * FROM students WHERE id = ?", (student_id,)
-    ).fetchone()
-    conn.close()
 
-    if student is None:
-        return jsonify({"error": "Student not found"}), 404
+    conn = None
 
-    return jsonify(dict(student))
+    try:
+        conn = get_db_connection()
+
+        student = conn.execute(
+            "SELECT * FROM students WHERE id = ?",
+            (student_id,)
+        ).fetchone()
+
+        if student is None:
+            return jsonify({"error": "Student not found"}), 404
+
+        return jsonify(dict(student)), 200
+
+    except sqlite3.Error:
+        logger.exception("Failed to retrieve student")
+        return jsonify({"error": "Database operation failed"}), 500
+
+    finally:
+        if conn:
+            conn.close()
 
 
 # Update student
 @app.route("/students/<int:student_id>", methods=["PUT"])
 @require_api_key
 def update_student(student_id):
-    data = request.get_json()
 
-    if not data:
-        return jsonify({"error": "JSON data is required"}), 400
+    data = request.get_json(silent=True)
 
-    required_fields = ["name", "email", "department", "age"]
+    if data is None:
+        return jsonify({"error": "Valid JSON data is required"}), 400
 
-    for field in required_fields:
-        if field not in data or data[field] in (None, ""):
-            return jsonify({"error": f"{field} is required"}), 400
+    error = validate_student_data(data)
 
-    if not isinstance(data["age"], int) or data["age"] <= 0:
-        return jsonify({"error": "Age must be a positive integer"}), 400
+    if error:
+        return jsonify({"error": error}), 400
 
-    if not is_valid_email(data["email"]):
-        return jsonify({"error": "Invalid email address"}), 400
-
-    conn = get_db_connection()
+    conn = None
 
     try:
+        conn = get_db_connection()
+
         result = conn.execute(
             """UPDATE students
-               SET name = ?, email = ?, department = ?, age = ?
-               WHERE id = ?""",
+            SET name = ?, email = ?, department = ?, age = ?
+            WHERE id = ?""",
             (
-                data["name"], data["email"],
-                data["department"], data["age"], student_id
+                data["name"].strip(),
+                data["email"].strip(),
+                data["department"].strip(),
+                data["age"],
+                student_id
             )
         )
-        conn.commit()
 
         if result.rowcount == 0:
             return jsonify({"error": "Student not found"}), 404
 
-        return jsonify({"message": "Student updated successfully"})
+        conn.commit()
 
-    except Exception:
-        return jsonify({"error": "Email already exists or invalid data"}), 400
+        logger.info("Student updated: ID %s", student_id)
+
+        return jsonify({
+            "message": "Student updated successfully"
+        }), 200
+
+    except sqlite3.IntegrityError:
+        logger.warning("Duplicate email during student update")
+        return jsonify({"error": "Email already exists"}), 409
+
+    except sqlite3.Error:
+        logger.exception("Failed to update student")
+        return jsonify({"error": "Database operation failed"}), 500
 
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 # Delete student
 @app.route("/students/<int:student_id>", methods=["DELETE"])
 @require_api_key
 def delete_student(student_id):
-    conn = get_db_connection()
 
-    result = conn.execute(
-        "DELETE FROM students WHERE id = ?", (student_id,)
-    )
-    conn.commit()
-    conn.close()
+    conn = None
 
-    if result.rowcount == 0:
-        return jsonify({"error": "Student not found"}), 404
+    try:
+        conn = get_db_connection()
 
-    return jsonify({"message": "Student deleted successfully"})
+        result = conn.execute(
+            "DELETE FROM students WHERE id = ?",
+            (student_id,)
+        )
+
+        if result.rowcount == 0:
+            return jsonify({"error": "Student not found"}), 404
+
+        conn.commit()
+
+        logger.info("Student deleted: ID %s", student_id)
+
+        return jsonify({
+            "message": "Student deleted successfully"
+        }), 200
+
+    except sqlite3.Error:
+        logger.exception("Failed to delete student")
+        return jsonify({"error": "Database operation failed"}), 500
+
+    finally:
+        if conn:
+            conn.close()
 
 
 if __name__ == "__main__":
     create_table()
+    logger.info("Student Management API started")
     app.run(debug=True)
